@@ -477,6 +477,13 @@ class Merger:
             if this and other:
                 if this[-1] < other[0]:
                     del this[:]
+            # Dependency edge from the previous access of the same
+            # kind, so that accesses of the same kind (e.g. writes to
+            # the same address) keep their relative order.  Chaining
+            # through the latest access of the same kind is sufficient
+            # to preserve the order of all earlier ones.
+            if this:
+                add_edge(this[-1], n)
             this.append(n)
             for inst in other:
                 add_edge(inst, n)
@@ -576,6 +583,11 @@ class Merger:
                 if options.preserve_mem_order:
                     if last_mem_write and last_mem_read and last_mem_write[-1] < last_mem_read[-1]:
                         last_mem_write[:] = []
+                    # Write-after-write dependencies: without them,
+                    # consecutive writes to the same memory address may
+                    # be reordered by the topological sort.
+                    for i in last_mem_write:
+                        add_edge(i, n)
                     last_mem_write.append(n)
                     for i in last_mem_read:
                         add_edge(i, n)
