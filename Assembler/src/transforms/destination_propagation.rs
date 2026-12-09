@@ -146,7 +146,14 @@ impl super::Pass for Pass {
                                     }
                                 }
                             }
-                            if ok {
+                            // Only eliminate the conversion pair when the
+                            // conversion result is read exactly once (by the
+                            // matching back-conversion).  Without a reader
+                            // (cnt == 0), bj/ij still point at the first
+                            // statement of the program and NOP-ing it would
+                            // delete an unrelated (usually initializing)
+                            // instruction.
+                            if ok && cnt == 1 {
                                 // Convert first function to a MOV and second to a NOP
                                 let dest: Spanned<Register> = Spanned::from(destination2);
                                 let src: Spanned<Operand> = Spanned::from(source);
