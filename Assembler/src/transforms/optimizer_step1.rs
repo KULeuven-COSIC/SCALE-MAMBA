@@ -274,6 +274,10 @@ impl super::Pass for Pass {
         if cx.optimization_level < 2 {
             return;
         }
+        // Kept for reverting blocks whose open-batch pairing would be
+        // broken by the transformations below (see end of apply).
+        let original_stmts: Vec<_> =
+            body.blocks.iter().map(|b| b.stmts.clone()).collect();
         'blocks: for (block_id, block) in body.blocks.iter_mut().enumerate() {
             // don't panic on subnormal assembly
             if block.stmts.is_empty() {
@@ -534,6 +538,47 @@ impl super::Pass for Pass {
                 }
             }
             debug!("\t\tFinished optimizing block");
+        }
+        // The Player dequeues stopopen results by position, so the
+        // transformed program must keep the positional pairing of
+        // startopen/stopopen batches: every stopopen must match the
+        // number of registers opened since the previous stopopen.
+        // Merging and per-partition sorting above can break this
+        // invariant (observed with programs containing many open
+        // batches in one barrier partition), silently miscompiling
+        // the program.  Blocks where the invariant does not hold are
+        // reverted to their original statements.  This check runs on
+        // all blocks, including blocks where the merge phase gave up
+        // early.
+        for (block_id, block) in body.blocks.iter_mut().enumerate() {
+            let mut pending = 0usize;
+            let mut pairing_ok = true;
+            for stmt in &block.stmts {
+                match &stmt.instr {
+                    Instruction::StartOpen { registers } => {
+                        pending += registers.len();
+                    }
+                    Instruction::StopOpen { registers } => {
+                        if registers.len() != pending {
+                            pairing_ok = false;
+                            break;
+                        }
+                        pending = 0;
+                    }
+                    _ => {}
+                }
+            }
+            if pending != 0 {
+                pairing_ok = false;
+            }
+            if !pairing_ok {
+                println!(
+                    "WARNING: start_stop_open reverted block {}: \
+                     mismatched startopen/stopopen batches",
+                    block_id
+                );
+                block.stmts = original_stmts[block_id].clone();
+            }
         }
     }
 }
