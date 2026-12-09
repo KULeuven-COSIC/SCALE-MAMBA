@@ -10,6 +10,7 @@ All rights reserved
 using namespace std;
 
 #include "Math/Matrix.h"
+#include <cstring>
 #include "Open_Protocol.h"
 #include "Tools/Crypto.h"
 #include "config.h"
@@ -58,83 +59,82 @@ void Open_Protocol::AddToValues(const vector<gfp> &values, int connection)
   vals[connection].insert(vals[connection].end(), values.begin(), values.end());
 }
 
+
+/* Maximum payload of a single message exchanged during Open_To_All.
+ *
+ * Previously the whole opening batch was serialized into one message
+ * and sent with a blocking write before any party read from the
+ * network.  With the send ring used by Open_To_All (each party writes
+ * to its peer before reading anything), a single message larger than
+ * the transport buffer capacity (about 4.25 MB on default Linux TCP
+ * settings, i.e. ~265k field elements) blocks every SSL_write and
+ * deadlocks all parties.  Exchanging the batch in bounded chunks,
+ * alternating sends and receives, keeps each in-flight message well
+ * below the transport capacity and avoids the deadlock.  The byte
+ * stream and the protocol semantics are unchanged: chunk boundaries
+ * are derived deterministically from S.size() and the chunk size, so
+ * all parties agree on the message sequence without extra signaling.
+ */
+#define OPEN_EXCHANGE_CHUNK_BYTES (1 << 20)
+
 void Open_Protocol::Open_To_All_Begin(vector<gfp> &values,
                                       const vector<Share> &S, Player &P,
                                       int connection,
                                       bool verbose)
 {
   values.resize(S.size()); // Get rid of tiresome segfault errors
-  unsigned long max_len= S.size() * gfp::size() * Share::SD.M.row_dim();
-
-  buff.resize(max_len);
-
-  if (verbose)
-    {
-      cout << "Size: " << S.size() << " " << S[0].a.size() << endl;
-    }
-  if (Share::SD.type == Full)
-    {
-      unsigned int length= 0;
-      for (unsigned int i= 0; i < S.size(); i++)
-        {
-          values[i]= S[i].a[0];
-          length+= values[i].output(buff.get_buffer() + length);
-        }
-      P.send_all(buff.get_buffer(), length, connection);
-    }
-  else
-    {
-      for (unsigned int p= 0; p < P.nplayers(); p++)
-        {
-          if (Share::SD.OpenC[P.whoami()][p] == 1 && p != P.whoami())
-            {
-              unsigned int length= 0;
-              for (unsigned int k= 0; k < S[0].a.size(); k++)
-                {
-                  for (unsigned int i= 0; i < S.size(); i++)
-                    {
-                      if (Share::SD.RCt[P.whoami()][p][k] == 1)
-                        {
-                          length+= S[i].a[k].output(buff.get_buffer() + length);
-                        }
-                    }
-                }
-              P.send_to_player(p, buff.get_buffer(), length, connection);
-            }
-        }
-    }
+  /* The actual exchange is performed in Open_To_All_End in bounded
+     chunks, alternating sends and receives.  Begin/End are always
+     invoked back to back (see Processor), so deferring the network
+     traffic to End does not change the observable behaviour. */
   counter[connection]+= S.size();
 }
 
-/* All data for the checkig is processed here to ensure 
+/* All data for the checkig is processed here to ensure
  * we get no inconsistency in check when swapping between
  * connection zero and connection one
  */
 void Open_Protocol::Open_To_All_End(vector<gfp> &values, const vector<Share> &S,
                                     Player &P, int connection, bool verbose)
 {
-  /* No need to resize buff, as Open_To_All_Begin did that */
-
   if (verbose)
     {
       cout << "Size: " << S.size() << " " << S[0].a.size() << endl;
     }
 
+  const size_t gs= gfp::size();
+  const size_t chunk_vals= OPEN_EXCHANGE_CHUNK_BYTES / gs;
   const uint8_t *P_sbuff= 0;
   unsigned int length, p= P.whoami();
   if (Share::SD.type == Full)
     {
-      gfp a;
-      for (unsigned int j= 0; j < P.nplayers(); j++)
+      /* Serialize my shares once; values[] accumulates the running
+         sum of all shares as chunks arrive. */
+      buff.resize(S.size() * gs);
+      length= 0;
+      for (unsigned int i= 0; i < S.size(); i++)
         {
-          if (j != p)
+          values[i]= S[i].a[0];
+          length+= values[i].output(buff.get_buffer() + length);
+        }
+      bool first= true;
+      for (size_t off= 0; off < S.size() || first; off+= chunk_vals)
+        {
+          first= false;
+          size_t c= S.size() - off < chunk_vals ? S.size() - off : chunk_vals;
+          gfp a;
+          P.send_all(buff.get_buffer() + off * gs, c * gs, connection);
+          for (unsigned int j= 0; j < P.nplayers(); j++)
             {
-              P_sbuff= P.receive_from_player(j, length, connection);
-              length= 0;
-              for (unsigned int i= 0; i < S.size(); i++)
+              if (j != p)
                 {
-                  length+= a.input(P_sbuff + length);
-                  values[i].add(a);
+                  P_sbuff= P.receive_from_player(j, length, connection);
+                  unsigned int l= 0;
+                  for (size_t i= 0; i < c; i++)
+                    {
+                      l+= a.input(P_sbuff + l);
+                      values[off + i].add(a);
+                    }
                 }
             }
         }
@@ -143,52 +143,146 @@ void Open_Protocol::Open_To_All_End(vector<gfp> &values, const vector<Share> &S,
     }
   else
     {
-      vector<vector<gfp>> vs(Share::SD.ReconS[p].size(), vector<gfp>(S.size()));
+      /* Row index of every (player, share) pair in the reconstruction
+         matrix, using the same counting order as the original
+         implementation. */
+      vector<vector<int>> row(P.nplayers());
       int c= 0;
       for (unsigned int j= 0; j < P.nplayers(); j++)
         {
-          if (Share::SD.OpenC[j][p] == 1 && j != p)
-            {
-              P_sbuff= P.receive_from_player(j, length, connection);
-            }
-
-          length= 0;
+          row[j].assign(Share::SD.M.shares_per_player(j), -1);
           for (unsigned int k= 0; k < Share::SD.M.shares_per_player(j); k++)
             {
               if (j == p)
                 {
-                  for (unsigned int i= 0; i < S.size(); i++)
-                    {
-                      vs[c][i]= S[i].a[k];
-                    }
-                  c++;
+                  row[j][k]= c++;
                 }
               else if (Share::SD.RCt[j][p][k] == 1)
                 {
-                  for (unsigned int i= 0; i < S.size(); i++)
-                    {
-                      length+= vs[c][i].input(P_sbuff + length);
-                    }
-                  c++;
+                  row[j][k]= c++;
                 }
             }
         }
+      size_t nrows= c;
 
-      dot_product(values, Share::SD.ReconS[p], vs);
-      vector<vector<gfp>> ssv(Share::SD.ReconSS[p].size(), vector<gfp>(vs[0].size()));
-      Mul(ssv, Share::SD.ReconSS[p], vs);
-
-      // Prepare to hash into the state
-      length= 0;
-      for (unsigned int i= 0; i < S.size(); i++)
+      /* Serialize my contribution for every target player.  The
+         layout for target t is: for every k with RCt[p][t][k]==1 (in
+         k order), the whole values dimension -- identical to the
+         original single-message layout.  myoff[t] is the start byte
+         offset of target t's block, nk[t] the number of selected
+         shares. */
+      vector<uint8_t> mydata;
+      vector<size_t> myoff(P.nplayers() + 1, 0);
+      vector<unsigned int> nk(P.nplayers(), 0);
+      for (unsigned int t= 0; t < P.nplayers(); t++)
         {
-          for (unsigned int j= 0; j < ssv.size(); j++)
+          if (Share::SD.OpenC[p][t] == 1 && t != p)
             {
-              length+= ssv[j][i].output(buff.get_buffer() + length);
+              for (unsigned int k= 0; k < S[0].a.size(); k++)
+                {
+                  if (Share::SD.RCt[p][t][k] == 1)
+                    {
+                      nk[t]++;
+                      size_t pos= mydata.size();
+                      mydata.resize(pos + S.size() * gs);
+                      unsigned int l= 0;
+                      for (unsigned int i= 0; i < S.size(); i++)
+                        {
+                          l+= S[i].a[k].output(mydata.data() + pos + l);
+                        }
+                    }
+                }
             }
+          myoff[t + 1]= mydata.size();
         }
-      // Hash into the state
-      SHA256_Update(&sha256[connection], buff.get_buffer(), length);
+
+      /* Exchange in chunks: send my chunk to every target, then read
+         one chunk from every sender, then reconstruct and hash the
+         chunk.  Every in-flight message is bounded by
+         OPEN_EXCHANGE_CHUNK_BYTES (+ header), well below the transport
+         buffer capacity, so no party blocks while its peers are also
+         writing.  Chunk boundaries are derived deterministically from
+         S.size(), so all parties agree on the message sequence. */
+      bool first= true;
+      for (size_t i0= 0; i0 < S.size() || first; i0+= chunk_vals)
+        {
+          first= false;
+          size_t cvals= S.size() - i0 < chunk_vals ? S.size() - i0 : chunk_vals;
+
+          /* send my chunk to every target player */
+          for (unsigned int t= 0; t < P.nplayers(); t++)
+            {
+              if (Share::SD.OpenC[p][t] == 1 && t != p)
+                {
+                  size_t nbytes= nk[t] * cvals * gs;
+                  vector<uint8_t> chunkbuf(nbytes);
+                  size_t w= 0;
+                  unsigned int ks= 0;
+                  for (unsigned int k= 0; k < S[0].a.size(); k++)
+                    {
+                      if (Share::SD.RCt[p][t][k] == 1)
+                        {
+                          memcpy(chunkbuf.data() + w,
+                                 mydata.data() + myoff[t] + (ks * S.size() + i0) * gs,
+                                 cvals * gs);
+                          w+= cvals * gs;
+                          ks++;
+                        }
+                    }
+                  P.send_to_player(t, chunkbuf.data(), nbytes, connection);
+                }
+            }
+
+          vector<vector<gfp>> vs(nrows, vector<gfp>(cvals));
+          /* own rows */
+          for (unsigned int k= 0; k < Share::SD.M.shares_per_player(p); k++)
+            {
+              for (size_t i= 0; i < cvals; i++)
+                {
+                  vs[row[p][k]][i]= S[i0 + i].a[k];
+                }
+            }
+          /* receive one chunk from every sender */
+          for (unsigned int j= 0; j < P.nplayers(); j++)
+            {
+              if (Share::SD.OpenC[j][p] == 1 && j != p)
+                {
+                  P_sbuff= P.receive_from_player(j, length, connection);
+                  unsigned int l= 0;
+                  for (unsigned int k= 0; k < Share::SD.M.shares_per_player(j); k++)
+                    {
+                      if (Share::SD.RCt[j][p][k] == 1)
+                        {
+                          for (size_t i= 0; i < cvals; i++)
+                            {
+                              l+= vs[row[j][k]][i].input(P_sbuff + l);
+                            }
+                        }
+                    }
+                }
+            }
+
+          /* reconstruct and hash this chunk */
+          vector<gfp> vchunk(cvals);
+          dot_product(vchunk, Share::SD.ReconS[p], vs);
+          for (size_t i= 0; i < cvals; i++)
+            {
+              values[i0 + i]= vchunk[i];
+            }
+          vector<vector<gfp>> ssv(Share::SD.ReconSS[p].size(), vector<gfp>(cvals));
+          Mul(ssv, Share::SD.ReconSS[p], vs);
+
+          vector<uint8_t> hbuf(ssv.size() * cvals * gs);
+          length= 0;
+          for (size_t i= 0; i < cvals; i++)
+            {
+              for (size_t j= 0; j < ssv.size(); j++)
+                {
+                  length+= ssv[j][i].output(hbuf.data() + length);
+                }
+            }
+          SHA256_Update(&sha256[connection], hbuf.data(), length);
+        }
     }
   counter[connection]-= S.size();
   open_cnt[connection]+= values.size();
@@ -197,6 +291,7 @@ void Open_Protocol::Open_To_All_End(vector<gfp> &values, const vector<Share> &S,
       RunOpenCheck(P, "", connection);
     }
 }
+
 
 /* We run it on the connection c as other connection might have
  * some opening still to do
